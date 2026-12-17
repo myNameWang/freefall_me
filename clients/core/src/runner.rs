@@ -25,6 +25,10 @@ pub struct Args {
     pub text: Option<String>,
     pub mode: Mode,
     pub private: Option<String>,
+    pub display: Option<u32>,
+    pub confirm_ui: bool,
+    pub horizon: bool,
+    pub horizon_focus: bool,
     pub fake: bool,
     pub seconds: u64,
 }
@@ -35,6 +39,10 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         text: None,
         mode: Mode::DryRun,
         private: None,
+        display: None,
+        confirm_ui: false,
+        horizon: false,
+        horizon_focus: false,
         fake: false,
         seconds: 30,
     };
@@ -47,30 +55,47 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
+            "--display" if a.display.is_none() => {
+                a.display = Some(
+                    value()?
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("display must be a positive monitor number")?,
+                );
+            }
+            "--confirm-ui" if !a.confirm_ui => a.confirm_ui = true,
+            "--horizon" if !a.horizon => a.horizon = true,
+            "--horizon-focus" if !a.horizon_focus => a.horizon_focus = true,
             "--fake" => a.fake = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+    // General Drive stays unavailable. The only exception has its own
+    // native consent, foreground check and keyboard-only input backend.
+    if a.mode == Mode::Drive && (!a.horizon || !(1..=300).contains(&a.seconds)) {
+        return Err("drive mode needs the app's consent flow and a bounded Horizon session".into());
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
     }
+    if (a.display.is_some() || a.confirm_ui) && (a.fake || a.private.as_deref().is_none_or(|n| n.trim().is_empty())) {
+        return Err("--display and --confirm-ui require a real --private app".into());
+    }
+    if a.confirm_ui && a.mode != Mode::Background && !(a.horizon && a.mode == Mode::Drive) {
+        return Err("--confirm-ui requires --mode background".into());
+    }
+    if a.horizon_focus && !(a.horizon && a.mode == Mode::Drive) {
+        return Err("--horizon-focus requires --horizon --mode drive".into());
+    }
+    if a.horizon && (!cfg!(windows) || !a.confirm_ui || a.private.as_deref() != Some("vmware-view")) {
+        return Err("--horizon requires Windows, --private vmware-view --mode background or drive --confirm-ui".into());
+    }
     Ok(a)
 }
 
-pub const USAGE: &str =
-    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--display N] [--confirm-ui] [--horizon [--horizon-focus]] [--seconds N]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -159,17 +184,63 @@ pub fn run_with_output(
     a: &Args,
     backends: Backends,
     hooks: RunHooks,
-    mut output: impl FnMut(String),
+    output: impl FnMut(String),
 ) -> Result<(), String> {
+    run_with_prompt(client_name, a, backends, hooks, output, None)
+}
+
+/// The native client may opt in to a local per-request prompt. No network message enables it.
+pub fn run_with_prompt(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    mut output: impl FnMut(String),
+    prompt: Option<crate::session::ConfirmPrompt>,
+) -> Result<(), String> {
+    if a.confirm_ui && prompt.is_none() {
+        return Err("this client has no confirmation UI".into());
+    }
     // Don't submit a task the client would abandon at once.
     if a.text.is_some() && a.seconds == 0 {
         return Err(TASK_TIMEOUT.into());
     }
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
+    if a.mode == Mode::Drive {
+        let ask = prompt.ok_or("drive requires a native consent UI")?;
+        if !cfg!(windows)
+            || !a.horizon
+            || !a.confirm_ui
+            || a.fake
+            || a.private.as_deref() != Some("vmware-view")
+            || !(1..=300).contains(&a.seconds)
+            || !matches!(backends.input.name(), "horizon-keyboard" | "horizon-focus")
+        {
+            return Err("drive needs a private Horizon keyboard backend".into());
+        }
+        let scope = if backends.input.name() == "horizon-focus" {
+            "允许 Freefall 在本次连接中单击一次已核对的 Horizon 远端画布？仅限左键单击，不允许键盘输入或拖动。"
+                .to_string()
+        } else {
+            format!(
+                "允许 Freefall 在本次连接中使用前台键盘？最多 {} 秒。仅限当前 Horizon 虚拟桌面，每次输入另行确认。不会操作鼠标或剪贴板。连续两次 Esc 可停止。",
+                a.seconds
+            )
+        };
+        if !ask("vmware-view", hooks.target, &scope, Duration::from_secs(55)) {
+            return Err("foreground keyboard consent declined or target changed".into());
+        }
+        cfg.drive_consent = true;
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
-        let display = if cfg.platform.as_deref() == Some("windows") {
+        let display = if let Some(id) = a.display {
+            if !backends.capture.displays().iter().any(|d| d.id == id) {
+                return Err(format!("unknown display {id}"));
+            }
+            id
+        } else if cfg.platform.as_deref() == Some("windows") {
             match backends.capture.displays().as_slice() {
                 [] => return Err("no display".into()),
                 [only] => only.id,
@@ -188,6 +259,11 @@ pub fn run_with_output(
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if a.confirm_ui {
+        if let Some(prompt) = prompt {
+            c.set_confirmation_prompt(prompt);
+        }
+    }
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
     c.capture_once()?;
@@ -333,5 +409,48 @@ mod tests {
                 .as_deref(),
             Some("FixtureApp")
         );
+    }
+
+    #[test]
+    fn display_and_ui_require_an_explicit_private_target() {
+        let args = parse_args(&s(&[
+            "--private",
+            "app",
+            "--display",
+            "2",
+            "--mode",
+            "background",
+            "--confirm-ui",
+        ]))
+        .unwrap();
+        assert_eq!(args.display, Some(2));
+        assert!(args.confirm_ui);
+        for invalid in [
+            "--horizon",
+            "--horizon-focus",
+            "--mode background --private vmware-view --horizon --confirm-ui --horizon-focus",
+            "--mode drive --private app --confirm-ui --horizon",
+            "--mode drive --private vmware-view --horizon",
+            "--mode drive --private vmware-view --confirm-ui --horizon --seconds 301",
+            "--mode background --private vmware-view --horizon",
+            "--mode background --private app --confirm-ui --horizon",
+            "--mode background --private vmware-view --confirm-ui --horizon --horizon",
+            "--display 1",
+            "--private app --display 0",
+            "--private app --display -1",
+            "--private app --display 2 --display 1",
+            "--private app --confirm-ui",
+            "--mode background --confirm-ui",
+            "--fake --private app --display 2",
+            "--fake --private app --mode background --confirm-ui",
+        ] {
+            assert!(
+                parse_args(&s(&invalid.split_whitespace().collect::<Vec<_>>())).is_err(),
+                "{invalid}"
+            );
+        }
+        let args = parse_args(&s(&["--private", "app", "--display", "99"])).unwrap();
+        let (backends, _) = fakes::backends(Some(FAKE_TARGET));
+        assert!(run("windows", &args, backends).unwrap_err().contains("unknown display"));
     }
 }

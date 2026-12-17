@@ -5,7 +5,8 @@
 //! capture unless the user picks Private mode, confirmations denied by a
 //! client without UI, Esc twice stops everything.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -49,6 +50,65 @@ impl ClientConfig {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+/// App name, pinned process identity, exact action summary, and time left for one decision.
+pub type ConfirmPrompt = fn(&str, TargetBinding, &str, Duration) -> bool;
+
+// A keyboard grant is consumed on the next command, including mismatches.
+// Only the exact text displayed by the trusted local dialog is eligible.
+struct KeyboardGrant {
+    cmd_id: String,
+    line: String,
+    deadline: Instant,
+}
+impl KeyboardGrant {
+    fn new(request: &ConfirmRequest, deadline: Instant, focus: bool) -> Option<Self> {
+        let cmd_id = request.cmd_id.as_ref()?.clone();
+        if cmd_id.is_empty() || cmd_id.len() > 128 {
+            return None;
+        }
+        let line = request
+            .summary
+            .strip_suffix(" (the focused element is unknown)")
+            .unwrap_or(&request.summary);
+        let action = lines::parse(line).ok()?;
+        let allowed = if focus {
+            matches!(
+                action,
+                Line::Click {
+                    button: lines::Button::Left,
+                    count: 1,
+                    ..
+                }
+            )
+        } else {
+            match action {
+                Line::Type { text } => {
+                    !text.is_empty() && text.len() <= 768 && text.bytes().all(|c| c.is_ascii_graphic() || c == b' ')
+                }
+                Line::Press { keys } => {
+                    keys.len() == 1 && matches!(keys[0].as_str(), "return" | "enter" | "backspace" | "escape")
+                }
+                _ => false,
+            }
+        };
+        allowed.then(|| Self {
+            cmd_id,
+            line: line.to_string(),
+            deadline,
+        })
+    }
+    fn matches(&self, id: &str, line: &str) -> bool {
+        self.cmd_id == id && self.line == line && Instant::now() < self.deadline
+    }
+}
+
+struct PendingPrompt {
+    grant: Option<KeyboardGrant>,
+    id: String,
+    answer: Receiver<bool>,
+    deadline: Instant,
+}
+
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 
@@ -77,6 +137,10 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    confirm_prompt: Option<ConfirmPrompt>,
+    seen_confirmations: HashSet<String>,
+    pending_prompt: Option<PendingPrompt>,
+    keyboard_grant: Option<KeyboardGrant>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -106,6 +170,10 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            confirm_prompt: None,
+            seen_confirmations: HashSet::new(),
+            pending_prompt: None,
+            keyboard_grant: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -290,14 +358,138 @@ impl<T: Transport> Client<T> {
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
-            None => return self.run_queue().map(|_| None),
+            None => {
+                self.finish_prompt(false)?;
+                return self.run_queue().map(|_| None);
+            }
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
             Some(Incoming::Closed) => return Err("brain closed the session".into()),
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
+        let cancelled = matches!(&event, BrainEvent::Label(l) if matches!(l.label.as_str(), "Paused" | "Listening"))
+            || matches!(&event, BrainEvent::TaskUpdated(t) if matches!(t.state.as_str(), "done" | "stopped"))
+            || matches!(&event, BrainEvent::Error(_));
+        if cancelled {
+            self.keyboard_grant = None;
+        }
+        if self.pending_prompt.is_some() {
+            if matches!(&event, BrainEvent::Commands(_) | BrainEvent::ConfirmRequest(_)) {
+                self.finish_prompt(true)?;
+                return Err("overlapping operation while waiting for confirmation".into());
+            }
+            self.finish_prompt(cancelled)?;
+        }
         self.handle(&event)?;
         Ok(Some(event))
+    }
+
+    pub fn awaiting_confirmation(&self) -> bool {
+        self.pending_prompt.is_some()
+    }
+
+    pub fn set_confirmation_prompt(&mut self, prompt: ConfirmPrompt) {
+        self.confirm_prompt = Some(prompt);
+    }
+
+    fn reply_to_prompt(&mut self, id: String, approved: bool) -> Result<(), String> {
+        if self.confirm_prompt.is_some() {
+            eprintln!("ff-local: approval_reply={approved}");
+        }
+        self.log.push(format!("confirmation approved: {approved}"));
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: id,
+                approved,
+            },
+        )
+    }
+
+    fn finish_prompt(&mut self, cancel: bool) -> Result<(), String> {
+        let Some(pending) = self.pending_prompt.as_ref() else {
+            return Ok(());
+        };
+        let approved = if cancel || self.stopped || Instant::now() >= pending.deadline {
+            false
+        } else {
+            match pending.answer.try_recv() {
+                Ok(answer) => answer,
+                Err(TryRecvError::Disconnected) => false,
+                Err(TryRecvError::Empty) => return Ok(()),
+            }
+        };
+        let pending = self.pending_prompt.take().expect("checked above");
+        let ok =
+            approved && self.poll_user()? == Decision::Ignore && !self.stopped && Instant::now() < pending.deadline;
+        self.keyboard_grant = if ok { pending.grant } else { None };
+        self.reply_to_prompt(pending.id, ok)
+    }
+
+    fn begin_prompt(&mut self, request: &ConfirmRequest) -> Result<(), String> {
+        self.keyboard_grant = None;
+        let id = request.confirm_id.clone();
+        if self.stopped || self.poll_user()? != Decision::Ignore {
+            return self.reply_to_prompt(id, false);
+        }
+        let Some(prompt) = self.confirm_prompt else {
+            return self.reply_to_prompt(id, self.cfg.confirm == ConfirmPolicy::Approve);
+        };
+        let CaptureScope::Private { name, binding, .. } = &self.cfg.scope else {
+            return self.reply_to_prompt(id, false);
+        };
+        let keyboard = self.cfg.mode == Mode::Drive
+            && self.cfg.drive_consent
+            && matches!(self.b.input.name(), "horizon-keyboard" | "horizon-focus")
+            && name == "vmware-view";
+        if (self.cfg.mode != Mode::Background && !keyboard)
+            || !self.queue.is_empty()
+            || self.pending_prompt.is_some()
+            || id.trim().is_empty()
+            || id.len() > 128
+            || request.summary.trim().is_empty()
+            || request.summary.chars().count() > 1200
+            || request
+                .summary
+                .chars()
+                .any(|ch| ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            || !request.countdown_s.is_finite()
+            || request.countdown_s <= 1.0
+            || self.seen_confirmations.len() >= 1024
+            || !self.seen_confirmations.insert(id.clone())
+        {
+            return self.reply_to_prompt(id, false);
+        }
+        let budget = Duration::from_secs_f64(request.countdown_s.min(60.0) - 1.0);
+        let deadline = Instant::now() + budget;
+        let grant = if keyboard {
+            let Some(g) = KeyboardGrant::new(request, deadline, self.b.input.name() == "horizon-focus") else {
+                eprintln!("ff-local: unsupported_keyboard_request");
+                return self.reply_to_prompt(id, false);
+            };
+            Some(g)
+        } else {
+            None
+        };
+        let (tx, answer) = std::sync::mpsc::sync_channel(1);
+        let (app, target, text) = (name.clone(), *binding, request.summary.clone());
+        // Keep the network pump and Esc monitor running during the native modal loop.
+        let thread = std::thread::Builder::new()
+            .name("freefall-consent".into())
+            .spawn(move || {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let _ = tx.send(!remaining.is_zero() && prompt(&app, target, &text, remaining));
+            });
+        if thread.is_err() {
+            return self.reply_to_prompt(id, false);
+        }
+        self.pending_prompt = Some(PendingPrompt {
+            id,
+            answer,
+            deadline,
+            grant,
+        });
+        Ok(())
     }
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
@@ -305,6 +497,7 @@ impl<T: Transport> Client<T> {
             BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
             BrainEvent::Label(l) => {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
+                    self.keyboard_grant = None;
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
                     self.queue.clear();
@@ -319,17 +512,7 @@ impl<T: Transport> Client<T> {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
             }
-            BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
-                self.log.push(format!("confirm {:?}: {}", approved, r.summary));
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
-            }
+            BrainEvent::ConfirmRequest(r) => self.begin_prompt(r)?,
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
                 let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
@@ -417,6 +600,15 @@ impl<T: Transport> Client<T> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
+        if matches!(self.b.input.name(), "horizon-keyboard" | "horizon-focus")
+            && self.cfg.mode == Mode::Drive
+            && !self
+                .keyboard_grant
+                .take()
+                .is_some_and(|g| g.matches(&c.cmd_id, &c.line))
+        {
+            return Err("horizon: missing or mismatched single-command approval".into());
+        }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
@@ -424,6 +616,9 @@ impl<T: Transport> Client<T> {
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
         if line.is_element() {
+            if matches!(self.b.input.name(), "horizon-keyboard" | "horizon-focus") {
+                return Err("horizon: guest controls are not local UI Automation elements".into());
+            }
             return self.run_element(c, &line);
         }
         if matches!(&line, Line::Release { key } if key == "all") {
@@ -608,7 +803,8 @@ impl<T: Transport> Client<T> {
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
+        let busy =
+            interrupts && (self.keyboard_grant.is_some() || !self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),
@@ -618,6 +814,7 @@ impl<T: Transport> Client<T> {
                 NackScope::Escape
             }
         };
+        self.keyboard_grant = None;
         let released = self.release_input();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
@@ -661,5 +858,49 @@ impl<T: Transport> Client<T> {
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
         let _ = self.release_input();
+    }
+}
+
+#[cfg(test)]
+mod keyboard_grant_tests {
+    use super::*;
+    fn grant(summary: &str, deadline: Instant) -> Option<KeyboardGrant> {
+        KeyboardGrant::new(
+            &ConfirmRequest {
+                confirm_id: "k".into(),
+                cmd_id: Some("c1".into()),
+                summary: summary.into(),
+                countdown_s: 60.0,
+            },
+            deadline,
+            false,
+        )
+    }
+    #[test]
+    fn keyboard_grant_binds_id_and_exact_line() {
+        let d = Instant::now() + Duration::from_secs(2);
+        let g = grant(r#"type "abc" (the focused element is unknown)"#, d).unwrap();
+        assert!(g.matches("c1", r#"type "abc""#));
+        assert!(!g.matches("c1", r#"type "abd""#));
+        assert!(!g.matches("c2", r#"type "abc""#));
+        assert!(grant("press return", d).is_some());
+        assert!(
+            !grant("press return", Instant::now())
+                .unwrap()
+                .matches("c1", "press return")
+        );
+    }
+    #[test]
+    fn keyboard_grant_excludes_mouse_holds_shortcuts_and_line_breaks() {
+        for s in [
+            "hold a",
+            "press ctrl+s",
+            "click 1 1",
+            "type #1 x",
+            "open app",
+            "type \"a\\nb\"",
+        ] {
+            assert!(grant(s, Instant::now()).is_none(), "{s}");
+        }
     }
 }
