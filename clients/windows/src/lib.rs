@@ -76,7 +76,24 @@ pub fn main() -> i32 {
 fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
-    let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
+    let mut backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
+    let prompt: freefall_client_core::session::ConfirmPrompt = if a.horizon {
+        let binding = target.ok_or("no_target_app")?;
+        let surface = if a.mode == freefall_client_core::protocol::Mode::Drive {
+            win::horizon::Surface::activate_and_bind(binding)?
+        } else {
+            win::horizon::Surface::bind(binding)?
+        };
+        backends.input = Box::new(if a.horizon_focus {
+            win::input::WinInput::for_horizon_focus(surface)
+        } else {
+            win::input::WinInput::for_horizon(surface)
+        });
+        eprintln!("ff-local: horizon_renderer_bound");
+        win::confirm::ask_horizon
+    } else {
+        win::confirm::ask
+    };
     let monitor = win::monitor::Monitor::start()?;
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
@@ -84,7 +101,7 @@ fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         // The session owns the monitor; the hooks come off when it ends.
         user_events: Box::new(move || monitor.drain()),
     };
-    runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
+    runner::run_with_prompt(CLIENT_NAME, a, backends, hooks, output, Some(prompt))
 }
 
 #[cfg(not(windows))]

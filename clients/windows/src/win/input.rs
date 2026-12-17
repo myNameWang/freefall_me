@@ -33,6 +33,9 @@ use crate::winlist;
 #[derive(Default)]
 pub struct WinInput {
     held: Held,
+    horizon: Option<super::horizon::Surface>,
+    focus_only: bool,
+    focus_used: bool,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -40,7 +43,7 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 }
 
 /// The window is the bound instance's (same pid, same start time).
-fn owned_by(h: HWND, target: TargetBinding) -> bool {
+pub(super) fn owned_by(h: HWND, target: TargetBinding) -> bool {
     !h.0.is_null() && probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.start_time)
 }
 
@@ -48,7 +51,7 @@ fn owned_by(h: HWND, target: TargetBinding) -> bool {
 /// that is null (the app is in the background, so Windows reports no
 /// focus), the caret's window, then the thread's active window, then the
 /// topmost window. Each candidate must belong to the target.
-fn focus_window(target: TargetBinding) -> Result<HWND, String> {
+pub(super) fn focus_window(target: TargetBinding) -> Result<HWND, String> {
     let windows = probe::windows();
     let top = winlist::paint_order(&windows, target)
         .last()
@@ -76,7 +79,7 @@ fn focus_window(target: TargetBinding) -> Result<HWND, String> {
     }
 }
 
-fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
+pub(super) fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     // SAFETY: PostMessageW copies the values; the window was checked to be the target's.
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
@@ -175,7 +178,7 @@ fn input(r: &Record) -> Option<INPUT> {
 }
 
 /// One SendInput call; returns how many records Windows accepted.
-fn send(records: &[Record]) -> usize {
+pub(super) fn send(records: &[Record]) -> usize {
     let inputs: Vec<INPUT> = records.iter().filter_map(input).collect();
     if inputs.is_empty() {
         return records.len();
@@ -199,7 +202,7 @@ fn screen_and_layout() -> (keys::VirtualScreen, HKL) {
     }
 }
 
-fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
+pub(super) fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
     move |c| {
         let mut units = [0u16; 2];
         // SAFETY: VkKeyScanExW is a pure lookup in the layout.
@@ -208,6 +211,21 @@ fn layout_fn(layout: HKL) -> impl Fn(char) -> Option<i16> {
 }
 
 impl WinInput {
+    pub fn for_horizon_focus(surface: super::horizon::Surface) -> Self {
+        Self {
+            horizon: Some(surface),
+            focus_only: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn for_horizon(surface: super::horizon::Surface) -> Self {
+        Self {
+            horizon: Some(surface),
+            ..Self::default()
+        }
+    }
+
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
         // SAFETY: GetAsyncKeyState only reads key state.
         keys::modifier_guard(
@@ -257,7 +275,13 @@ impl WinInput {
 
 impl Input for WinInput {
     fn name(&self) -> &'static str {
-        "win32"
+        if self.focus_only {
+            "horizon-focus"
+        } else if self.horizon.is_some() {
+            "horizon-keyboard"
+        } else {
+            "win32"
+        }
     }
 
     fn post(
@@ -266,6 +290,45 @@ impl Input for WinInput {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
+        if let Some(surface) = self.horizon {
+            if !matches!(mode, Mode::Background | Mode::Drive) || target != Some(surface.client) {
+                return Err("off_target_window".into());
+            }
+            if self.focus_only {
+                if mode != Mode::Drive || std::mem::replace(&mut self.focus_used, true) {
+                    return Err("horizon: one focus action per connection".into());
+                }
+                use freefall_client_core::lines::Button;
+                let [
+                    PlannedEvent::MouseMove { x, y },
+                    PlannedEvent::MouseDown { button: Button::Left },
+                    PlannedEvent::MouseUp { button: Button::Left },
+                ] = events
+                else {
+                    return Err("horizon: single left click required".into());
+                };
+                let (screen, layout) = screen_and_layout();
+                // SAFETY: read-only checks. No focus click with a held key/button.
+                if keys::MODIFIER_VKS
+                    .iter()
+                    .chain([1, 2, 4].iter())
+                    .any(|&k| unsafe { GetAsyncKeyState(k as i32) } < 0)
+                {
+                    return Err("horizon: modifier or button held".into());
+                }
+                surface.check_point(*x, *y)?;
+                keys::drive(
+                    events,
+                    screen,
+                    &layout_fn(layout),
+                    &mut self.held,
+                    &mut send,
+                    &mut |_| {},
+                )?;
+                return Ok("horizon-focus-click-unverified");
+            }
+            return surface.post(events, mode == Mode::Drive);
+        }
         match mode {
             Mode::Background => background(events, target.ok_or("no_target_app")?),
             Mode::Drive => self.drive(events, target),

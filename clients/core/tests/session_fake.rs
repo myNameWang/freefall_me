@@ -899,3 +899,188 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
     let once = ["key_down shift", "key_up shift"];
     assert_eq!(posted, [once, once].concat(), "never `press a`");
 }
+
+#[test]
+fn local_consent_is_bound_to_one_request_and_never_logged_as_command_text() {
+    let (mut c, mut brain, _) = session(Mode::Background, true);
+    c.set_confirmation_prompt(|_, target, summary, remaining| {
+        assert_eq!(target, APP);
+        assert!(remaining <= Duration::from_secs(59));
+        summary == "example command"
+    });
+    for (id, text, seconds, expected) in [
+        ("first", "example command", 60, true),
+        ("first", "example command", 60, false),
+        ("cancel", "declined", 60, false),
+        ("expired", "example command", 0, false),
+        ("", "example command", 20, false),
+        ("bidi", "\u{202e}abc", 60, false),
+    ] {
+        brain.say(
+            "confirm.request",
+            json!({"confirm_id": id, "summary": text, "countdown_s": seconds}),
+        );
+        c.pump(T).unwrap();
+        for _ in 0..100 {
+            if !c.awaiting_confirmation() {
+                break;
+            }
+            c.pump(Duration::from_millis(5)).unwrap();
+        }
+        assert_eq!(
+            brain.expect("confirm.reply"),
+            json!({"confirm_id": id, "approved": expected})
+        );
+    }
+    assert!(!c.log.join("").contains("example command"));
+}
+
+#[test]
+fn consent_is_unavailable_outside_private_background_mode() {
+    for (mode, private) in [(Mode::DryRun, true), (Mode::Background, false), (Mode::Guide, true)] {
+        let (mut c, mut brain, _) = session(mode, private);
+        c.set_confirmation_prompt(|_, _, _, _| panic!("must not ask"));
+        brain.say(
+            "confirm.request",
+            json!({"confirm_id": "k", "summary": "press return", "countdown_s": 60}),
+        );
+        c.pump(T).unwrap();
+        for _ in 0..100 {
+            if !c.awaiting_confirmation() {
+                break;
+            }
+            c.pump(Duration::from_millis(5)).unwrap();
+        }
+        assert_eq!(brain.expect("confirm.reply")["approved"], false);
+    }
+}
+
+#[test]
+fn a_stop_during_the_prompt_cancels_consent() {
+    use freefall_client_core::safety::{UserEvent, UserEventKind};
+    let (mut c, mut brain, _) = session(Mode::Background, true);
+    c.set_confirmation_prompt(|_, _, _, _| true);
+    let mut samples = 0;
+    c.set_user_monitor(Box::new(move || {
+        samples += 1;
+        if samples == 2 {
+            return [1.0, 1.2]
+                .map(|t| UserEvent {
+                    kind: UserEventKind::KeyDown { escape: true },
+                    tag: 0,
+                    t,
+                })
+                .to_vec();
+        }
+        Vec::new()
+    }));
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": "stop", "summary": "press return", "countdown_s": 20}),
+    );
+    c.pump(T).unwrap();
+    for _ in 0..100 {
+        if !c.awaiting_confirmation() {
+            break;
+        }
+        c.pump(Duration::from_millis(5)).unwrap();
+    }
+    assert!(c.stopped());
+    brain.expect("computer.input.nack");
+    assert_eq!(brain.expect("confirm.reply")["approved"], false);
+}
+
+#[test]
+fn foreground_confirmation_is_single_use_and_fails_closed() {
+    use freefall_client_core::backend::Input;
+    use freefall_client_core::plan::PlannedEvent;
+    struct Keyboard;
+    impl Input for Keyboard {
+        fn name(&self) -> &'static str {
+            "horizon-keyboard"
+        }
+        fn post(
+            &mut self,
+            events: &[PlannedEvent],
+            mode: Mode,
+            target: Option<TargetBinding>,
+        ) -> Result<&'static str, String> {
+            assert_eq!(target, Some(APP));
+            assert_eq!(mode, Mode::Drive);
+            assert!(matches!(events,[PlannedEvent::Unicode{text}] if text == "abc"));
+            Ok("fixture-keyboard")
+        }
+    }
+    let (end, peer) = mem_pair();
+    let (mut backends, _) = fakes::backends(Some(APP));
+    backends.input = Box::new(Keyboard);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "vmware-view".into(),
+    };
+    let mut brain = Brain(peer);
+    brain.say("session.created", json!({"session":"s_1","brain":"freefall/0.2"}));
+    let mut c = Client::new(cfg, end, backends);
+    c.set_confirmation_prompt(|_, _, summary, _| summary.starts_with("type "));
+    c.start(T).unwrap();
+    assert_eq!(brain.expect("session.create")["drive_consent"], true);
+    c.capture_once().unwrap();
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+    let send = |b: &mut Brain, c: &mut Client<MemTransport>, id: &str, line: &str| {
+        command(b, c, json!([{"cmd_id":id,"line":line,"mode":"drive","frame_seq":1}]))[0]["ok"].clone()
+    };
+    let grant = |b: &mut Brain, c: &mut Client<MemTransport>, id: &str| {
+        b.say("confirm.request",json!({"cmd_id":id, "confirm_id":id.to_string()+"_prompt", "countdown_s":60, "summary":r#"type "abc" (the focused element is unknown)"#}));
+        c.pump(T).unwrap();
+        for _ in 0..100 {
+            if !c.awaiting_confirmation() {
+                break;
+            }
+            c.pump(Duration::from_millis(5)).unwrap();
+        }
+        assert_eq!(b.expect("confirm.reply")["approved"], true);
+    };
+    let line = r#"type "abc""#;
+    assert_eq!(send(&mut brain, &mut c, "c1", line), false);
+    grant(&mut brain, &mut c, "c2");
+    assert_eq!(send(&mut brain, &mut c, "c2", line), true);
+    assert_eq!(send(&mut brain, &mut c, "c2", line), false);
+    grant(&mut brain, &mut c, "c3");
+    assert_eq!(send(&mut brain, &mut c, "c3", "press return"), false);
+    assert_eq!(send(&mut brain, &mut c, "c3", line), false);
+    grant(&mut brain, &mut c, "c4");
+    assert_eq!(send(&mut brain, &mut c, "c5", line), false);
+    grant(&mut brain, &mut c, "c6");
+    brain.say("computer.label.updated", json!({"label":"Paused"}));
+    c.pump(T).unwrap();
+    assert_eq!(send(&mut brain, &mut c, "c6", line), false);
+    for (id, kind, data) in [
+        ("c7", "error", json!({"code":"invalid","message":"invalid"})),
+        ("c8", "task.updated", json!({"task_id":1,"title":"test","state":"done"})),
+        (
+            "c9",
+            "task.updated",
+            json!({"task_id":1,"title":"test","state":"stopped"}),
+        ),
+    ] {
+        grant(&mut brain, &mut c, id);
+        brain.say(kind, data);
+        c.pump(T).unwrap();
+        assert_eq!(send(&mut brain, &mut c, id, line), false);
+    }
+    grant(&mut brain, &mut c, "c10");
+    let takeover = UserEvent {
+        kind: UserEventKind::MouseDown,
+        tag: 0,
+        t: 1.0,
+    };
+    assert_eq!(c.on_user_event(takeover).unwrap(), Decision::Interrupt);
+    brain.expect("computer.input.nack");
+    assert_eq!(send(&mut brain, &mut c, "c10", line), false);
+}

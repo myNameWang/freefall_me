@@ -6,7 +6,8 @@ WebSocket like the macOS app does.
 
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
+                 [--mode dry-run|background|guide|drive] [--private APP] [--seconds N]
+                 [--display N] [--confirm-ui] [--horizon [--horizon-focus]]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -56,11 +57,8 @@ has focus: Windows does not pass input meant for an elevated window to a
 non-elevated process's hooks. Click a normal window first, or close the
 terminal running `freefall-windows`. The client says so before the first frame.
 
-Drive mode needs a consent UI the headless binary does not have, so
-`freefall-windows` refuses `--mode drive` today (TODO in
-`clients/core/src/runner.rs`). The drive fixes above are tested with fakes on
-any OS and, on the Windows runner, by `tests/e2e_windows.rs`; none has run on
-a real desktop yet.
+General-purpose Drive remains disabled. The Windows-only Horizon profiles
+below have a local consent UI and are limited to a verified remote canvas.
 
 The session sends `platform: "windows"` in `session.create`, so the brain plans
 ctrl shortcuts (`cmd` is the Windows key there), the safety gate confirms
@@ -72,7 +70,103 @@ physical pixels and every display reports scale 1. Full-screen capture uses
 the primary monitor (display 1). At startup, `--private APP` picks the monitor
 showing the largest part of the app's topmost visible window. It stays on
 that monitor for the session. If you move the app to another monitor, start
-a new session there.
+a new session there. With several windows of the same app, pass
+`--display 2` to select the second monitor without moving the window. The
+primary display is 1. If the chosen display is absent or has no window owned
+by the target, capture fails closed.
+
+## Confirm individual actions on Windows
+
+`--confirm-ui` enables a local Windows prompt for each confirmation request
+in a real private background session. Only an explicit Yes accepts the
+displayed request. No is the default. Cancel, expiry, a changed process or
+focused window, and duplicate requests deny the action. Press Esc twice to
+stop. A headless run without this option continues to deny confirmations.
+Blocked commands stay blocked. This flag alone cannot enable Drive.
+
+```text
+freefall-windows --private vmware-view --display 2 --mode background --confirm-ui --brain ws://127.0.0.1:8765/v1/session --text "Check the active console"
+```
+
+The brain must already be listening on the local address. A remote desktop may
+ignore posted background messages. Check the next frame before sending
+another command.
+
+## Horizon virtual desktops
+
+A remote Windows application runs inside the guest. Local UI Automation does
+not establish which control in the guest owns keyboard focus. In a Horizon
+session the client frame and the remote canvas can belong to different
+processes. The opt-in Windows backend requires one visible, verified
+vmware-remotemks.exe child of vmware-view.exe in the same installation
+directory. It pins both process creation times, window handles, keyboard
+focus, and the center hit test. It rejects ambiguous canvases, foreground
+loss and mismatched command grants. A separate full-screen connection bar
+is not a remote canvas. Only client windows are captured.
+
+Use a local Freefall brain and a private target. The following flags are
+added to the regular brain URL, task and timeout arguments.
+
+| Operation | Flags |
+| --- | --- |
+| Observe | `--private vmware-view --display 2 --mode dry-run` |
+| One left click in the guest | `--private vmware-view --display 2 --mode drive --confirm-ui --horizon --horizon-focus` |
+| Single-line keyboard input | `--private vmware-view --display 2 --mode drive --confirm-ui --horizon` |
+
+The display index is an example. Choose the monitor containing the client.
+Foreground attachment requests activation once. Windows can decline it.
+The client does not reposition the window. The local operator authorizes
+a session lasting at most 300 seconds, then reviews each operation. The
+brain must request confirmation for every acting command. For a local
+Freefall 0.2.0 bridge set risk_threshold to 0 and risk_fast_path to false
+for these profiles. The client consumes one command ID and the exact line
+per approval. Esc twice stops the session.
+
+First verify the private frame. If necessary, use a separate focus connection
+to click an inert part of the guest app or its text field, verify the guest
+caret, disconnect and open a keyboard connection. Only plain keys represented
+by the active layout without modifiers are supported. The keyboard profile
+does not use the clipboard or mouse. Always check the guest echo in a fresh
+frame before sending Return. An accepted input batch does not prove delivery
+to the guest. Stop on stale frames, lost focus or inconsistent output.
+Windows foreground events are subject to a focus race even after validation.
+
+### Optional stdio MCP adapter
+
+The [Windows adapter](mcp/windows_mcp.py) uses the Freefall 0.2.0 Python
+runtime with MCP and pywin32 (tested with pywin32 312). It starts a private
+loopback server and expects `freefall-windows.exe` next to the Python files.
+The adapter selects display 2 for Horizon. For a different monitor, change
+the `"--display", "2"` argument in the staged copy of `windows_mcp.py` before
+connecting. Display 1 is the primary monitor.
+
+From the repository root in PowerShell, build and stage the adapter outside
+the checkout. The example uses the Python interpreter from a Freefall
+installation. Use a Python environment with the dependencies above if the
+installation is elsewhere.
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'Programs\Freefall\brain\python\python.exe'
+$stage = Join-Path $env:LOCALAPPDATA 'Freefall-Horizon'
+cargo build --manifest-path clients/Cargo.toml --locked --release -p freefall-windows --bin freefall-windows
+if ($LASTEXITCODE -ne 0) { throw 'Windows client build failed' }
+New-Item -ItemType Directory -Force -Path $stage | Out-Null
+Copy-Item clients/windows/mcp/*.py -Destination $stage
+Copy-Item clients/target/release/freefall-windows.exe -Destination $stage
+& $python -B -I -X utf8 "$stage\check_mcp.py"
+& $python -B -I -X utf8 "$stage\windows_mcp.py" --config
+```
+
+If `CARGO_TARGET_DIR` is set, copy the executable from its `release` folder.
+The offline check uses simulated frames and input. The last command prints
+the stdio configuration for your MCP host. The optional Codex planner is
+off by default.
+
+Connect to `vmware-view` with `freefall_connect` in `dry-run` first. Use
+`freefall_observe` to check the guest and `freefall_stop` to disconnect.
+Choose `horizon-focus` for a single click or `horizon-keyboard` for typing.
+Submit one line per `freefall_act` call and check a fresh frame before
+continuing. The adapter disconnects after 60 idle seconds.
 
 ## Tests
 
